@@ -1,30 +1,87 @@
+workflow:
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+    - if: '$CI_COMMIT_BRANCH'
+
 stages:
-  - test
+  - validate
+  - security
   - build
 
 variables:
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE"
   IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
-  DOCKER_TLS_CERTDIR: "/certs"
 
-test_app:
-  stage: test
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_DRIVER: "overlay2"
+
+  NPM_CONFIG_CACHE: "$CI_PROJECT_DIR/.npm"
+
+cache:
+  key:
+    files:
+      - package-lock.json
+  paths:
+    - .npm/
+
+validate_node_app:
+  stage: validate
   image: node:20-alpine
   script:
-    - npm install
+    - npm ci --cache .npm --prefer-offline
     - npm test
 
-build_and_push_image:
+npm_dependency_audit:
+  stage: security
+  image: node:20-alpine
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - npm audit --audit-level=high
+
+secret_scan:
+  stage: security
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  script:
+    - gitleaks detect --source . --redact --verbose
+
+dockerfile_and_config_scan:
+  stage: security
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy config --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed .
+
+build_scan_and_maybe_push_image:
   stage: build
-  image: docker:24.0.5-cli
+  image: docker:27-cli
   services:
-    - name: docker:24.0.5-dind
+    - name: docker:27-dind
       alias: docker
+      command: ["--tls=false"]
+
+  needs:
+    - validate_node_app
+    - npm_dependency_audit
+    - secret_scan
+    - dockerfile_and_config_scan
+
   before_script:
     - docker info
-    - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+
   script:
-    - docker build --pull -t "$CI_REGISTRY_IMAGE:latest" -t "$CI_REGISTRY_IMAGE:$IMAGE_TAG" .
-    - docker push "$CI_REGISTRY_IMAGE:latest"
-    - docker push "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
+    - docker build --pull -t "$IMAGE_NAME:$IMAGE_TAG" -t "$IMAGE_NAME:latest" .
+    - docker save "$IMAGE_NAME:$IMAGE_TAG" -o image.tar
+    - docker run --rm -v "$PWD":/work aquasec/trivy:latest image --input /work/image.tar --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+        docker push "$IMAGE_NAME:$IMAGE_TAG"
+        docker push "$IMAGE_NAME:latest"
+      else
+        echo "Not on default branch. Image was built and scanned, but not pushed."
+      fi
+      
